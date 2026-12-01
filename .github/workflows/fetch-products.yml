@@ -1,0 +1,719 @@
+name: Fetch Trending Products
+
+on:
+  schedule:
+    - cron: "0 12 1 * *"
+  workflow_dispatch:
+    inputs:
+      refresh_amazon:
+        description: "Refresh Amazon/Lens monthly cache?"
+        required: true
+        default: "true"
+        type: choice
+        options: ["false", "true"]
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: droptrend-fetch-products
+  cancel-in-progress: false
+
+env:
+  GHCR_IMAGE: ghcr.io/ayazzxcs/droptrendv2-backend:latest
+
+jobs:
+  fetch-cj:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Preflight check required secrets
+        env:
+          BACKEND_REPO_TOKEN: ${{ secrets.BACKEND_REPO_TOKEN }}
+          CJ_EMAIL: ${{ secrets.CJ_EMAIL }}
+          CJ_API_KEY: ${{ secrets.CJ_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BACKEND_REPO_TOKEN:-}" ]; then
+            echo "Missing BACKEND_REPO_TOKEN secret in Droptrendv-final."
+            exit 1
+          fi
+          if [ -z "${CJ_EMAIL:-}" ] || [ -z "${CJ_API_KEY:-}" ]; then
+            echo "Missing CJ_EMAIL or CJ_API_KEY secret in Droptrendv-final."
+            exit 1
+          fi
+          CAN_PUSH=$(curl -fsSL \
+            -H "Authorization: Bearer ${BACKEND_REPO_TOKEN}" \
+            "https://api.github.com/repos/ayazzxcs/Droptrendv2-backend" \
+            | python3 -c "import json,sys; d=json.load(sys.stdin); print(str(bool(d.get('permissions',{}).get('push'))).lower())")
+          if [ "$CAN_PUSH" != "true" ]; then
+            echo "BACKEND_REPO_TOKEN does not have push permission to ayazzxcs/Droptrendv2-backend."
+            exit 1
+          fi
+          echo "Verified BACKEND_REPO_TOKEN push access and required CJ secrets."
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch CJ Trending Products
+        env:
+          CJ_EMAIL: ${{ secrets.CJ_EMAIL }}
+          CJ_API_KEY: ${{ secrets.CJ_API_KEY }}
+          CJ_REQUEST_INTERVAL_MS: 2500
+          CJ_RETRIES: 8
+          CJ_RETRY_BASE_MS: 6000
+          CJ_TIMEOUT_MS: 60000
+          CJ_TRENDING_PAGES: 10
+          CJ_NORMAL_PAGES: 30
+          CJ_MIN_PRODUCTS: 500
+          CJ_MAX_PRODUCTS: 1500
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE"
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            --shm-size=2g \
+            -w /work \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -e CJ_EMAIL \
+            -e CJ_API_KEY \
+            -e CJ_REQUEST_INTERVAL_MS \
+            -e CJ_RETRIES \
+            -e CJ_RETRY_BASE_MS \
+            -e CJ_TIMEOUT_MS \
+            -e CJ_TRENDING_PAGES \
+            -e CJ_NORMAL_PAGES \
+            -e CJ_MIN_PRODUCTS \
+            -e CJ_MAX_PRODUCTS \
+            "$GHCR_IMAGE" \
+            node /app/scripts/fetch-cj-products.js
+
+      - name: Upload CJ products
+        uses: actions/upload-artifact@v4
+        with:
+          name: cj-products
+          path: |
+            cj-products.json
+            cj-products-meta.json
+            products.json
+            cj-sample-product.json
+
+  fetch-aliexpress:
+    needs: fetch-cj
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Download CJ products
+        uses: actions/download-artifact@v4
+        with:
+          name: cj-products
+          path: .
+
+      - name: Fetch fallback AliExpress cache from backend repo
+        env:
+          BACKEND_REPO_TOKEN: ${{ secrets.BACKEND_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          status=$(curl -sS -L \
+            -o aliexpress-products.json.tmp \
+            -w "%{http_code}" \
+            -H "Authorization: Bearer ${BACKEND_REPO_TOKEN}" \
+            -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/ayazzxcs/Droptrendv2-backend/contents/aliexpress-products.json?ref=main" || true)
+          if [ "$status" = "200" ] && [ -s aliexpress-products.json.tmp ]; then
+            mv aliexpress-products.json.tmp aliexpress-products.json
+            echo "Fetched aliexpress-products.json fallback cache."
+          else
+            rm -f aliexpress-products.json.tmp
+            echo "No fallback aliexpress-products.json fetched (HTTP $status)."
+          fi
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch AliExpress source products
+        env:
+          ALIEXPRESS_MAX_PRODUCTS: 1000
+          ALIEXPRESS_MAX_SEARCHES: 90
+          ALIEXPRESS_PRODUCTS_PER_KEYWORD: 24
+          ALIEXPRESS_MIN_PRODUCTS_PER_KEYWORD: 12
+          ALIEXPRESS_DELAY_MS: 2500
+          ALIEXPRESS_TIMEOUT_MS: 60000
+          ALIEXPRESS_SESSION_KEYWORD_BATCH_SIZE: 0
+          ALIEXPRESS_DISCOVER_KEYWORDS: "true"
+          ALIEXPRESS_DISCOVERY_CANDIDATE_LIMIT: 140
+          ALIEXPRESS_DISCOVERY_VALIDATION_LIMIT: 70
+          ALIEXPRESS_DISCOVERY_MIN_PRODUCTS: 8
+          ALIEXPRESS_STATIC_FALLBACK_ON_DISCOVERY_FAIL: "false"
+          ALIEXPRESS_DISCOVERY_IMMEDIATE_PROBE_RETRIES: 1
+          ALIEXPRESS_DISCOVERY_DEFERRED_PROBE_RETRIES: 3
+          ALIEXPRESS_DISCOVERY_PROBE_EMPTY_RESET_STREAK: 3
+          ALIEXPRESS_DISCOVERY_DEFERRED_RETRY_LIMIT: 70
+          ALIEXPRESS_PRODUCT_IMMEDIATE_FETCH_RETRIES: 1
+          ALIEXPRESS_PRODUCT_DEFERRED_FETCH_RETRIES: 3
+          ALIEXPRESS_PRODUCT_EMPTY_RESET_STREAK: 3
+          ALIEXPRESS_PRODUCT_DEFERRED_RETRY_LIMIT: 90
+          ALIEXPRESS_FALLBACK_CACHE: "true"
+          ALIEXPRESS_DETAIL_ENRICH: "true"
+          ALIEXPRESS_DETAIL_ENRICH_LIMIT: 0
+          ALIEXPRESS_DETAIL_TIMEOUT_MS: 35000
+          ALIEXPRESS_DETAIL_ENRICH_DELAY_MS: 1200
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            --shm-size=2g \
+            -w /work \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -e ALIEXPRESS_MAX_PRODUCTS \
+            -e ALIEXPRESS_MAX_SEARCHES \
+            -e ALIEXPRESS_PRODUCTS_PER_KEYWORD \
+            -e ALIEXPRESS_MIN_PRODUCTS_PER_KEYWORD \
+            -e ALIEXPRESS_DELAY_MS \
+            -e ALIEXPRESS_TIMEOUT_MS \
+            -e ALIEXPRESS_SESSION_KEYWORD_BATCH_SIZE \
+            -e ALIEXPRESS_DISCOVER_KEYWORDS \
+            -e ALIEXPRESS_DISCOVERY_CANDIDATE_LIMIT \
+            -e ALIEXPRESS_DISCOVERY_VALIDATION_LIMIT \
+            -e ALIEXPRESS_DISCOVERY_MIN_PRODUCTS \
+            -e ALIEXPRESS_STATIC_FALLBACK_ON_DISCOVERY_FAIL \
+            -e ALIEXPRESS_DISCOVERY_IMMEDIATE_PROBE_RETRIES \
+            -e ALIEXPRESS_DISCOVERY_DEFERRED_PROBE_RETRIES \
+            -e ALIEXPRESS_DISCOVERY_PROBE_EMPTY_RESET_STREAK \
+            -e ALIEXPRESS_DISCOVERY_DEFERRED_RETRY_LIMIT \
+            -e ALIEXPRESS_PRODUCT_IMMEDIATE_FETCH_RETRIES \
+            -e ALIEXPRESS_PRODUCT_DEFERRED_FETCH_RETRIES \
+            -e ALIEXPRESS_PRODUCT_EMPTY_RESET_STREAK \
+            -e ALIEXPRESS_PRODUCT_DEFERRED_RETRY_LIMIT \
+            -e ALIEXPRESS_FALLBACK_CACHE \
+            -e ALIEXPRESS_DETAIL_ENRICH \
+            -e ALIEXPRESS_DETAIL_ENRICH_LIMIT \
+            -e ALIEXPRESS_DETAIL_TIMEOUT_MS \
+            -e ALIEXPRESS_DETAIL_ENRICH_DELAY_MS \
+            "$GHCR_IMAGE" \
+            node /app/scripts/fetch-aliexpress-products.js
+
+      - name: Upload AliExpress products
+        uses: actions/upload-artifact@v4
+        with:
+          name: aliexpress-products
+          path: |
+            aliexpress-products.json
+            aliexpress-meta.json
+            aliexpress-keywords.json
+
+  merge-sources:
+    needs: [fetch-cj, fetch-aliexpress]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download CJ products
+        uses: actions/download-artifact@v4
+        with:
+          name: cj-products
+          path: .
+
+      - name: Download AliExpress products
+        uses: actions/download-artifact@v4
+        with:
+          name: aliexpress-products
+          path: .
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Merge CJ and AliExpress source products
+        env:
+          CJ_SOURCE_TARGET: 750
+          ALIEXPRESS_SOURCE_TARGET: 750
+          FINAL_MAX_PRODUCTS: 1500
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            --shm-size=2g \
+            -w /work \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -e CJ_SOURCE_TARGET \
+            -e ALIEXPRESS_SOURCE_TARGET \
+            -e FINAL_MAX_PRODUCTS \
+            "$GHCR_IMAGE" \
+            node /app/scripts/merge-source-products.js
+
+      - name: Upload merged source products
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-products
+          path: |
+            products.json
+            source-products-meta.json
+            cj-products.json
+            cj-products-meta.json
+            aliexpress-products.json
+            aliexpress-meta.json
+            aliexpress-keywords.json
+
+  google-trends:
+    needs: merge-sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    env:
+      GOOGLE_TRENDS_CHUNK_TOTAL: 10
+      GOOGLE_TRENDS_CHUNK_INDEX: ${{ matrix.chunk }}
+      GOOGLE_TRENDS_CHUNK_INDEX_BASE: 0
+      GOOGLE_TRENDS_KEYWORD_TIMEOUT_MS: 180000
+      GOOGLE_TRENDS_VARIANT_CONCURRENCY: 3
+    steps:
+      - name: Download source products
+        uses: actions/download-artifact@v4
+        with:
+          name: source-products
+          path: .
+
+      - name: Validate source JSON files
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            python3 -c 'import json,sys; json.load(open(sys.argv[1],"r",encoding="utf-8"))' "$file"
+          done < <(find . -maxdepth 1 -type f -name "*.json" -print0)
+          echo "JSON validation completed successfully"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch Google Trends chunk
+        run: |
+          set +e
+          docker run --rm --init \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            --shm-size=2g \
+            -w /work \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -e GOOGLE_TRENDS_CHUNK_TOTAL \
+            -e GOOGLE_TRENDS_CHUNK_INDEX \
+            -e GOOGLE_TRENDS_CHUNK_INDEX_BASE \
+            -e GOOGLE_TRENDS_KEYWORD_TIMEOUT_MS \
+            -e GOOGLE_TRENDS_VARIANT_CONCURRENCY \
+            "$GHCR_IMAGE" \
+            timeout 330m node /app/scripts/fetch-google-trends.js
+          EXIT_CODE=$?
+          echo "Google Trends chunk $GOOGLE_TRENDS_CHUNK_INDEX exited with code $EXIT_CODE"
+          exit 0
+
+      - name: Validate Google Trends chunk JSON
+        run: |
+          node - <<'NODE'
+          const fs = require("fs");
+          const index = process.env.GOOGLE_TRENDS_CHUNK_INDEX;
+          const chunkFile = `google-trends-chunk-${index}.json`;
+          const metaFile = `google-trends-meta-chunk-${index}.json`;
+          const signals = JSON.parse(fs.readFileSync(chunkFile, "utf8"));
+          const meta = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+
+          if (!Array.isArray(signals)) {
+            throw new Error(`${chunkFile} must contain a JSON array`);
+          }
+          if (signals.length !== Number(meta.savedSignalCount || 0)) {
+            throw new Error(
+              `${chunkFile} contains ${signals.length} signals, but metadata reports ${meta.savedSignalCount}`
+            );
+          }
+          console.log(`Validated ${chunkFile}: ${signals.length} signals`);
+          NODE
+
+      - name: Upload Google Trends chunk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: google-trends-chunk-${{ matrix.chunk }}
+          if-no-files-found: warn
+          path: |
+            google-trends-chunk-${{ matrix.chunk }}.json
+            google-trends-failed-chunk-${{ matrix.chunk }}.json
+            google-trends-checkpoint-chunk-${{ matrix.chunk }}.json
+            google-trends-meta-chunk-${{ matrix.chunk }}.json
+
+  amazon-lens:
+    needs: merge-sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - { start: 0, limit: 100, name: amazon-lens-0 }
+          - { start: 100, limit: 100, name: amazon-lens-100 }
+          - { start: 200, limit: 100, name: amazon-lens-200 }
+          - { start: 300, limit: 100, name: amazon-lens-300 }
+          - { start: 400, limit: 100, name: amazon-lens-400 }
+          - { start: 500, limit: 100, name: amazon-lens-500 }
+          - { start: 600, limit: 100, name: amazon-lens-600 }
+          - { start: 700, limit: 100, name: amazon-lens-700 }
+          - { start: 800, limit: 100, name: amazon-lens-800 }
+          - { start: 900, limit: 100, name: amazon-lens-900 }
+          - { start: 1000, limit: 100, name: amazon-lens-1000 }
+          - { start: 1100, limit: 100, name: amazon-lens-1100 }
+          - { start: 1200, limit: 100, name: amazon-lens-1200 }
+          - { start: 1300, limit: 100, name: amazon-lens-1300 }
+          - { start: 1400, limit: 100, name: amazon-lens-1400 }
+    steps:
+      - name: Download source products
+        uses: actions/download-artifact@v4
+        with:
+          name: source-products
+          path: .
+
+      - name: Fetch existing Amazon monthly cache and quota state
+        env:
+          BACKEND_REPO_TOKEN: ${{ secrets.BACKEND_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          for file in amazon-products.json lens-amazon-meta.json lens-provider-usage.json; do
+            status=$(curl -sS -L \
+              -o "${file}.tmp" \
+              -w "%{http_code}" \
+              -H "Authorization: Bearer ${BACKEND_REPO_TOKEN}" \
+              -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/ayazzxcs/Droptrendv2-backend/contents/${file}?ref=main" || true)
+            if [ "$status" = "200" ] && [ -s "${file}.tmp" ]; then
+              mv "${file}.tmp" "${file}"
+              echo "Fetched ${file}"
+            else
+              rm -f "${file}.tmp"
+              echo "Skipped ${file} (HTTP ${status})"
+            fi
+          done
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch Monthly Lens Amazon Matches chunk
+        env:
+          RESET_AMAZON_CACHE: ${{ github.event_name == 'schedule' || inputs.refresh_amazon == 'true' }}
+          MONTHLY_LENS_START_INDEX: ${{ matrix.start }}
+          MONTHLY_LENS_MAX_PRODUCTS: ${{ matrix.limit }}
+          MONTHLY_LENS_DELAY_MS: 1500
+          AMAZON_PAGE_DELAY_MS: 4500
+          AMAZON_MIN_TITLE_MATCH: 15
+          AMAZON_CANDIDATE_LIMIT: 8
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          APIFY_TOKENS: ${{ secrets.APIFY_TOKENS }}
+          APIFY_TOKEN_1: ${{ secrets.APIFY_TOKEN_1 }}
+          APIFY_TOKEN_2: ${{ secrets.APIFY_TOKEN_2 }}
+          APIFY_TOKEN_3: ${{ secrets.APIFY_TOKEN_3 }}
+          APIFY_TOKEN_4: ${{ secrets.APIFY_TOKEN_4 }}
+          APIFY_TOKEN_5: ${{ secrets.APIFY_TOKEN_5 }}
+          APIFY_TOKEN_6: ${{ secrets.APIFY_TOKEN_6 }}
+          APIFY_ACTOR_ID: omkar-cloud~google-lens-scraper
+          APIFY_LENS_MODE: visual_matches
+          APIFY_BATCH_SIZE: 1
+          APIFY_MONTHLY_LIMIT: 5000
+          DECODO_AUTH_BASE64: ${{ secrets.DECODO_AUTH_BASE64 }}
+          DECODO_2_AUTH_BASE64: ${{ secrets.DECODO_2_AUTH_BASE64 }}
+          DECODO_3_AUTH_BASE64: ${{ secrets.DECODO_3_AUTH_BASE64 }}
+          DECODO_MONTHLY_LIMIT: 700
+          DECODO_2_MONTHLY_LIMIT: 700
+          DECODO_3_MONTHLY_LIMIT: 700
+          BRIGHTDATA_API_KEY: ${{ secrets.BRIGHTDATA_API_KEY }}
+          BRIGHTDATA_COLLECTOR_ID: ${{ secrets.BRIGHTDATA_COLLECTOR_ID }}
+          BRIGHTDATA_ZONE: ${{ secrets.BRIGHTDATA_ZONE }}
+          BRIGHTDATA_ZONE_PASSWORD: ${{ secrets.BRIGHTDATA_ZONE_PASSWORD }}
+          BRIGHTDATA_BROWSER_WS: ${{ secrets.BRIGHTDATA_BROWSER_WS }}
+          BRIGHTDATA_BROWSER_WS_1: ${{ secrets.BRIGHTDATA_BROWSER_WS_1 }}
+          BRIGHTDATA_BROWSER_WS_2: ${{ secrets.BRIGHTDATA_BROWSER_WS_2 }}
+          BRIGHTDATA_BROWSER_WS_3: ${{ secrets.BRIGHTDATA_BROWSER_WS_3 }}
+          BRIGHTDATA_BROWSER_WS_4: ${{ secrets.BRIGHTDATA_BROWSER_WS_4 }}
+          BRIGHTDATA_BROWSER_WS_5: ${{ secrets.BRIGHTDATA_BROWSER_WS_5 }}
+          BRIGHTDATA_BROWSER_WS_6: ${{ secrets.BRIGHTDATA_BROWSER_WS_6 }}
+          BRIGHTDATA_BROWSER_WS_7: ${{ secrets.BRIGHTDATA_BROWSER_WS_7 }}
+          BRIGHTDATA_BROWSER_WS_8: ${{ secrets.BRIGHTDATA_BROWSER_WS_8 }}
+          BRIGHTDATA_BROWSER_WS_9: ${{ secrets.BRIGHTDATA_BROWSER_WS_9 }}
+          BRIGHTDATA_BROWSER_WS_10: ${{ secrets.BRIGHTDATA_BROWSER_WS_10 }}
+          BRIGHTDATA_BROWSER_WS_11: ${{ secrets.BRIGHTDATA_BROWSER_WS_11 }}
+          BRIGHTDATA_BROWSER_WS_12: ${{ secrets.BRIGHTDATA_BROWSER_WS_12 }}
+          BRIGHTDATA_BROWSER_WS_13: ${{ secrets.BRIGHTDATA_BROWSER_WS_13 }}
+          BRIGHTDATA_BROWSER_WS_14: ${{ secrets.BRIGHTDATA_BROWSER_WS_14 }}
+          BRIGHTDATA_BROWSER_WS_15: ${{ secrets.BRIGHTDATA_BROWSER_WS_15 }}
+          BRIGHTDATA_BROWSER_WS_16: ${{ secrets.BRIGHTDATA_BROWSER_WS_16 }}
+          BRIGHTDATA_BROWSER_WS_17: ${{ secrets.BRIGHTDATA_BROWSER_WS_17 }}
+          BRIGHTDATA_BROWSER_WS_18: ${{ secrets.BRIGHTDATA_BROWSER_WS_18 }}
+          BRIGHTDATA_BROWSER_WS_19: ${{ secrets.BRIGHTDATA_BROWSER_WS_19 }}
+          BRIGHTDATA_BROWSER_WS_20: ${{ secrets.BRIGHTDATA_BROWSER_WS_20 }}
+          BRIGHTDATA_BROWSER_WS_LIST: ${{ secrets.BRIGHTDATA_BROWSER_WS_LIST }}
+          BRIGHTDATA_BATCH_SIZE: 5
+          BRIGHTDATA_MONTHLY_LIMIT: 5000
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            --shm-size=2g \
+            -w /work \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -e RESET_AMAZON_CACHE \
+            -e MONTHLY_LENS_START_INDEX \
+            -e MONTHLY_LENS_MAX_PRODUCTS \
+            -e MONTHLY_LENS_DELAY_MS \
+            -e AMAZON_PAGE_DELAY_MS \
+            -e AMAZON_MIN_TITLE_MATCH \
+            -e AMAZON_CANDIDATE_LIMIT \
+            -e APIFY_TOKEN \
+            -e APIFY_TOKENS \
+            -e APIFY_TOKEN_1 \
+            -e APIFY_TOKEN_2 \
+            -e APIFY_TOKEN_3 \
+            -e APIFY_TOKEN_4 \
+            -e APIFY_TOKEN_5 \
+            -e APIFY_TOKEN_6 \
+            -e APIFY_ACTOR_ID \
+            -e APIFY_LENS_MODE \
+            -e APIFY_BATCH_SIZE \
+            -e APIFY_MONTHLY_LIMIT \
+            -e DECODO_AUTH_BASE64 \
+            -e DECODO_2_AUTH_BASE64 \
+            -e DECODO_3_AUTH_BASE64 \
+            -e DECODO_MONTHLY_LIMIT \
+            -e DECODO_2_MONTHLY_LIMIT \
+            -e DECODO_3_MONTHLY_LIMIT \
+            -e BRIGHTDATA_API_KEY \
+            -e BRIGHTDATA_COLLECTOR_ID \
+            -e BRIGHTDATA_ZONE \
+            -e BRIGHTDATA_ZONE_PASSWORD \
+            -e BRIGHTDATA_BROWSER_WS \
+            -e BRIGHTDATA_BROWSER_WS_1 \
+            -e BRIGHTDATA_BROWSER_WS_2 \
+            -e BRIGHTDATA_BROWSER_WS_3 \
+            -e BRIGHTDATA_BROWSER_WS_4 \
+            -e BRIGHTDATA_BROWSER_WS_5 \
+            -e BRIGHTDATA_BROWSER_WS_6 \
+            -e BRIGHTDATA_BROWSER_WS_7 \
+            -e BRIGHTDATA_BROWSER_WS_8 \
+            -e BRIGHTDATA_BROWSER_WS_9 \
+            -e BRIGHTDATA_BROWSER_WS_10 \
+            -e BRIGHTDATA_BROWSER_WS_11 \
+            -e BRIGHTDATA_BROWSER_WS_12 \
+            -e BRIGHTDATA_BROWSER_WS_13 \
+            -e BRIGHTDATA_BROWSER_WS_14 \
+            -e BRIGHTDATA_BROWSER_WS_15 \
+            -e BRIGHTDATA_BROWSER_WS_16 \
+            -e BRIGHTDATA_BROWSER_WS_17 \
+            -e BRIGHTDATA_BROWSER_WS_18 \
+            -e BRIGHTDATA_BROWSER_WS_19 \
+            -e BRIGHTDATA_BROWSER_WS_20 \
+            -e BRIGHTDATA_BROWSER_WS_LIST \
+            -e BRIGHTDATA_BATCH_SIZE \
+            -e BRIGHTDATA_MONTHLY_LIMIT \
+            "$GHCR_IMAGE" \
+            node /app/scripts/fetch-monthly-lens-amazon-matches.js
+
+      - name: Rename Amazon output files
+        run: |
+          mkdir -p amazon-lens-chunk
+          [ -f amazon-products.json ] && mv amazon-products.json amazon-lens-chunk/amazon-products-${{ matrix.start }}.json || true
+          [ -f lens-amazon-matches.json ] && mv lens-amazon-matches.json amazon-lens-chunk/lens-amazon-matches-${{ matrix.start }}.json || true
+          [ -f lens-amazon-failures.json ] && mv lens-amazon-failures.json amazon-lens-chunk/lens-amazon-failures-${{ matrix.start }}.json || true
+          [ -f lens-amazon-meta.json ] && mv lens-amazon-meta.json amazon-lens-chunk/lens-amazon-meta-${{ matrix.start }}.json || true
+          [ -f lens-provider-usage.json ] && mv lens-provider-usage.json amazon-lens-chunk/lens-provider-usage-${{ matrix.start }}.json || true
+
+      - name: Upload Amazon Lens chunk
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: amazon-lens-chunk/
+
+  merge:
+    needs: [merge-sources, google-trends, amazon-lens]
+    if: always() && !cancelled() && needs.merge-sources.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Download source products
+        uses: actions/download-artifact@v4
+        with:
+          name: source-products
+          path: .
+
+      - name: Download Google Trends chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: google-trends-chunk-*
+          merge-multiple: true
+          path: .
+
+      - name: Download Amazon Lens chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: amazon-lens-*
+          path: amazon-lens-artifacts
+          merge-multiple: true
+
+      - name: Fetch existing history and cache JSONs from backend repo
+        env:
+          BACKEND_REPO_TOKEN: ${{ secrets.BACKEND_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          for file in trend-history.json amazon-products.json; do
+            status=$(curl -sS -L \
+              -o "${file}.tmp" \
+              -w "%{http_code}" \
+              -H "Authorization: Bearer ${BACKEND_REPO_TOKEN}" \
+              -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/ayazzxcs/Droptrendv2-backend/contents/${file}?ref=main" || true)
+            if [ "$status" = "200" ] && [ -s "${file}.tmp" ]; then
+              mv "${file}.tmp" "${file}"
+              echo "Fetched ${file}"
+            else
+              rm -f "${file}.tmp"
+              echo "Skipped ${file} (HTTP ${status})"
+            fi
+          done
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Merge Google Trends chunks
+        env:
+          GOOGLE_TRENDS_CHUNK_TOTAL: 10
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            --shm-size=2g \
+            -w /work \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -e GOOGLE_TRENDS_CHUNK_TOTAL \
+            "$GHCR_IMAGE" \
+            node /app/scripts/merge-google-trends-chunks.js
+
+      - name: Combine Amazon Lens chunks
+        env:
+          RESET_AMAZON_CACHE: ${{ github.event_name == 'schedule' || inputs.refresh_amazon == 'true' }}
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const dir = 'amazon-lens-artifacts';
+          const read = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } };
+          const files = (pattern) => fs.existsSync(dir) ? fs.readdirSync(dir).filter(f => pattern.test(f)).sort((a,b) => +(a.match(/-(\d+)\.json$/)?.[1]||0) - +(b.match(/-(\d+)\.json$/)?.[1]||0)).map(f => `${dir}/${f}`) : [];
+          const records = (pattern) => files(pattern).flatMap(file => { const d=read(file,[]); return Array.isArray(d) ? d : d.products || d.matches || d.items || (d && typeof d==='object' ? [d] : []); });
+          const write = (name, data) => { fs.writeFileSync(name, JSON.stringify(data,null,2)); console.log(`Wrote ${name}: ${Array.isArray(data)?data.length:Object.keys(data).length}`); };
+          const clean = v => String(v||'').toLowerCase().replace(/https?:\/\//g,'').replace(/[?#].*$/g,'').replace(/[^a-z0-9]+/g,' ').replace(/\s+/g,' ').trim();
+          const key = x => { for (const [p,v] of [['product',x.productId||x.cjProductId||x.sourceProductId||x.id],['name',x.productName||x.cjProductName||x.originalProductName||x.keyword],['url',x.productUrl||x.url||x.amazonUrl],['title',x.title||x.amazonTitle]]) { const c=clean(v); if(c) return `${p}:${c}`; } return ''; };
+          const num = v => Number.isFinite(Number(v)) ? Number(v) : 0;
+          const quality = x => num(x.score)*1000+num(x.matchScore)*20+num(x.bestRating)*20+Math.log10(num(x.bestRatingsTotal)+1)*60+(x.productUrl||x.url||x.amazonUrl?30:0)+(x.asin?30:0)+(x.isBestSeller?40:0);
+          const reset = /^(1|true|yes)$/i.test(String(process.env.RESET_AMAZON_CACHE||'false'));
+          const cache = new Map();
+          const put = x => { const k=key(x); if(k && (!cache.has(k)||quality(x)>quality(cache.get(k)))) cache.set(k,x); };
+          if(!reset) (Array.isArray(read('amazon-products.json',[]))?read('amazon-products.json',[]):[]).forEach(put);
+          records(/^amazon-products-\d+\.json$/).forEach(put);
+          write('amazon-products.json',[...cache.values()]);
+          write('lens-amazon-matches.json',records(/^lens-amazon-matches-\d+\.json$/));
+          write('lens-amazon-failures.json',records(/^lens-amazon-failures-\d+\.json$/));
+          const usage={};
+          for(const file of files(/^lens-provider-usage-\d+\.json$/)){ const d=read(file,{}); for(const [month,providers] of Object.entries(d)){ usage[month]||={}; for(const [provider,value] of Object.entries(providers||{})) usage[month][provider]=Math.max(num(usage[month][provider]),num(value)); } }
+          write('lens-provider-usage.json',usage);
+          const metas=files(/^lens-amazon-meta-\d+\.json$/).map(f=>read(f,{})).filter(x=>x&&typeof x==='object'&&!Array.isArray(x));
+          const first=metas[0]||{}, month=metas.find(x=>x.month)?.month||new Date().toISOString().slice(0,7);
+          write('lens-amazon-meta.json',{...first,updatedAt:new Date().toISOString(),month,startIndex:0,maxProducts:metas.reduce((s,x)=>s+num(x.maxProducts),0),matches:metas.reduce((s,x)=>s+num(x.matches),0),failures:metas.reduce((s,x)=>s+num(x.failures),0),providerUsage:usage[month]||{},resetAmazonCache:metas.some(x=>Boolean(x.resetAmazonCache)),chunks:metas.map(x=>({startIndex:num(x.startIndex),maxProducts:num(x.maxProducts),matches:num(x.matches),failures:num(x.failures),providerUsage:x.providerUsage||{}}))});
+          NODE
+
+      - name: Merge Trend Signals
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            --shm-size=2g \
+            -w /work \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            "$GHCR_IMAGE" \
+            node /app/scripts/merge-trend-signals.js
+
+      - name: Validate final products.json
+        run: |
+          set -euo pipefail
+          node -e "const fs=require('fs'); const data=JSON.parse(fs.readFileSync('products.json','utf8')); if(!Array.isArray(data)||data.length===0){throw new Error('products.json is empty or not an array')} console.log('Validated products.json count:', data.length)"
+
+      - name: Push generated JSONs back to Droptrendv2-backend
+        env:
+          BACKEND_REPO_TOKEN: ${{ secrets.BACKEND_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          BACKEND_DIR="$(mktemp -d)"
+          ASKPASS_SCRIPT="$(mktemp)"
+          cleanup() {
+            rm -rf "$BACKEND_DIR" "$ASKPASS_SCRIPT"
+          }
+          trap cleanup EXIT
+
+          cat > "$ASKPASS_SCRIPT" <<'SH'
+          #!/usr/bin/env sh
+          case "$1" in
+            *Username*) echo "x-access-token" ;;
+            *Password*) echo "$BACKEND_REPO_TOKEN" ;;
+          esac
+          SH
+          chmod 700 "$ASKPASS_SCRIPT"
+          export GIT_ASKPASS="$ASKPASS_SCRIPT"
+          export GIT_TERMINAL_PROMPT=0
+
+          git clone --depth=1 --branch main "https://github.com/ayazzxcs/Droptrendv2-backend.git" "$BACKEND_DIR"
+
+          for file in products.json source-products-meta.json cj-products.json cj-products-meta.json aliexpress-products.json aliexpress-meta.json aliexpress-keywords.json google-trends.json google-trends-ranked.json google-trends-by-product.json google-trends-meta.json trend-keywords.json trend-keywords-all.json trend-history.json amazon-products.json lens-amazon-matches.json lens-amazon-failures.json lens-amazon-meta.json lens-provider-usage.json; do
+            [ -f "$file" ] && cp "$file" "$BACKEND_DIR/$file"
+          done
+          cp google-trends-chunk-*.json "$BACKEND_DIR/" 2>/dev/null || true
+          cp google-trends-failed-chunk-*.json "$BACKEND_DIR/" 2>/dev/null || true
+          cp google-trends-checkpoint-chunk-*.json "$BACKEND_DIR/" 2>/dev/null || true
+          cp google-trends-meta-chunk-*.json "$BACKEND_DIR/" 2>/dev/null || true
+
+          cd "$BACKEND_DIR"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          for file in products.json source-products-meta.json cj-products.json cj-products-meta.json aliexpress-products.json aliexpress-meta.json aliexpress-keywords.json google-trends.json google-trends-ranked.json google-trends-by-product.json google-trends-meta.json trend-keywords.json trend-keywords-all.json trend-history.json amazon-products.json lens-amazon-matches.json lens-amazon-failures.json lens-amazon-meta.json lens-provider-usage.json; do
+            [ -f "$file" ] && git add "$file"
+          done
+          git add google-trends-chunk-*.json google-trends-failed-chunk-*.json google-trends-checkpoint-chunk-*.json google-trends-meta-chunk-*.json 2>/dev/null || true
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+
+          git commit -m "Update trending products [skip ci]"
+          git push origin main || { git pull --rebase --autostash origin main; git push origin main; }
