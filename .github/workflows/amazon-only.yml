@@ -1,0 +1,325 @@
+name: Amazon Only (VRSQ Test & Run)
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_index:
+        description: "Start product index (used when run_all_chunks is false)"
+        required: true
+        default: "0"
+        type: string
+      max_products:
+        description: "Products to process per test run (used when run_all_chunks is false)"
+        required: true
+        default: "5"
+        type: string
+      run_all_chunks:
+        description: "Run all 15 chunks (0..1400 x 100) instead of a single slice?"
+        required: true
+        default: false
+        type: boolean
+      refresh_amazon:
+        description: "Ignore existing monthly Amazon cache (RESET_AMAZON_CACHE)?"
+        required: true
+        default: true
+        type: boolean
+      push_to_backend:
+        description: "Commit merged Amazon JSONs back to Droptrendv2-backend?"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: droptrend-amazon-only
+  cancel-in-progress: false
+
+env:
+  GHCR_IMAGE: ghcr.io/ayazzxcs/droptrendv2-backend:latest
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.build.outputs.matrix }}
+    steps:
+      - name: Build matrix chunks
+        id: build
+        env:
+          START_INDEX: ${{ inputs.start_index }}
+          MAX_PRODUCTS: ${{ inputs.max_products }}
+          RUN_ALL: ${{ inputs.run_all_chunks }}
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const runAll = String(process.env.RUN_ALL) === 'true';
+          let chunks;
+          if (runAll) {
+            chunks = Array.from({ length: 15 }, (_, idx) => {
+              const start = idx * 100;
+              return { start, limit: 100, name: `amazon-lens-${start}` };
+            });
+          } else {
+            const start = Math.max(0, parseInt(process.env.START_INDEX || '0', 10) || 0);
+            const limit = Math.max(1, parseInt(process.env.MAX_PRODUCTS || '5', 10) || 5);
+            chunks = [{ start, limit, name: `amazon-lens-${start}` }];
+          }
+          const json = JSON.stringify(chunks);
+          console.log('Matrix chunks:', json);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${json}\n`);
+          NODE
+
+  amazon-lens:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Free disk space and ensure swap on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          if [ ! -f /swapfile ]; then
+            sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile || true
+          fi
+          df -h
+          free -h
+
+      - name: Fetch products.json and Amazon cache from backend repo
+        env:
+          BACKEND_REPO_TOKEN: ${{ secrets.BACKEND_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BACKEND_REPO_TOKEN:-}" ]; then
+            echo "Missing BACKEND_REPO_TOKEN secret in Droptrendv-final."
+            exit 1
+          fi
+          curl -fsSL \
+            -H "Authorization: Bearer ${BACKEND_REPO_TOKEN}" \
+            -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/ayazzxcs/Droptrendv2-backend/contents/products.json?ref=main" \
+            -o products.json
+          node -e "const d=JSON.parse(require('fs').readFileSync('products.json','utf8')); if(!Array.isArray(d)||!d.length) throw new Error('products.json empty'); console.log('Loaded products.json count:', d.length)"
+
+          for file in amazon-products.json lens-amazon-meta.json lens-provider-usage.json; do
+            status=$(curl -sS -L \
+              -o "${file}.tmp" \
+              -w "%{http_code}" \
+              -H "Authorization: Bearer ${BACKEND_REPO_TOKEN}" \
+              -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/ayazzxcs/Droptrendv2-backend/contents/${file}?ref=main" || true)
+            if [ "$status" = "200" ] && [ -s "${file}.tmp" ]; then
+              mv "${file}.tmp" "${file}"
+              echo "Fetched ${file}"
+            else
+              rm -f "${file}.tmp"
+              echo "Skipped ${file} (HTTP ${status})"
+            fi
+          done
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Run VRSQ Amazon Lens chunk in backend container
+        env:
+          RESET_AMAZON_CACHE: ${{ inputs.refresh_amazon }}
+          MONTHLY_LENS_START_INDEX: ${{ matrix.start }}
+          MONTHLY_LENS_MAX_PRODUCTS: ${{ matrix.limit }}
+          MONTHLY_LENS_DELAY_MS: 1500
+          AMAZON_PAGE_DELAY_MS: 4500
+          AMAZON_MIN_TITLE_MATCH: 15
+          AMAZON_CANDIDATE_LIMIT: 8
+          VRSQ_ENABLED: "true"
+          VRSQ_PRIMARY: "true"
+          VRSQ_FALLBACK_LEGACY: "false"
+          VRSQ_MODEL: "qwen2.5vl:7b"
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            --shm-size=2g \
+            -w /work \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -e RESET_AMAZON_CACHE \
+            -e MONTHLY_LENS_START_INDEX \
+            -e MONTHLY_LENS_MAX_PRODUCTS \
+            -e MONTHLY_LENS_DELAY_MS \
+            -e AMAZON_PAGE_DELAY_MS \
+            -e AMAZON_MIN_TITLE_MATCH \
+            -e AMAZON_CANDIDATE_LIMIT \
+            -e VRSQ_ENABLED \
+            -e VRSQ_PRIMARY \
+            -e VRSQ_FALLBACK_LEGACY \
+            -e VRSQ_MODEL \
+            "$GHCR_IMAGE" \
+            node /app/scripts/fetch-monthly-lens-amazon-matches.js
+
+      - name: Organize Amazon output files
+        if: always()
+        run: |
+          mkdir -p amazon-lens-chunk
+          [ -f amazon-products.json ] && mv amazon-products.json amazon-lens-chunk/amazon-products-${{ matrix.start }}.json || true
+          [ -f lens-amazon-matches.json ] && mv lens-amazon-matches.json amazon-lens-chunk/lens-amazon-matches-${{ matrix.start }}.json || true
+          [ -f lens-amazon-failures.json ] && mv lens-amazon-failures.json amazon-lens-chunk/lens-amazon-failures-${{ matrix.start }}.json || true
+          [ -f lens-amazon-meta.json ] && mv lens-amazon-meta.json amazon-lens-chunk/lens-amazon-meta-${{ matrix.start }}.json || true
+          [ -f lens-provider-usage.json ] && mv lens-provider-usage.json amazon-lens-chunk/lens-provider-usage-${{ matrix.start }}.json || true
+          ls -lah amazon-lens-chunk/ || true
+
+      - name: Upload Amazon Lens chunk
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: amazon-lens-chunk/
+          if-no-files-found: warn
+
+  merge:
+    needs: amazon-lens
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download Amazon Lens chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: amazon-lens-*
+          path: amazon-lens-artifacts
+          merge-multiple: true
+
+      - name: Fetch existing Amazon cache from backend repo
+        if: ${{ inputs.refresh_amazon != true }}
+        env:
+          BACKEND_REPO_TOKEN: ${{ secrets.BACKEND_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          status=$(curl -sS -L \
+            -o amazon-products.json.tmp \
+            -w "%{http_code}" \
+            -H "Authorization: Bearer ${BACKEND_REPO_TOKEN}" \
+            -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/ayazzxcs/Droptrendv2-backend/contents/amazon-products.json?ref=main" || true)
+          if [ "$status" = "200" ] && [ -s amazon-products.json.tmp ]; then
+            mv amazon-products.json.tmp amazon-products.json
+          else
+            rm -f amazon-products.json.tmp
+          fi
+
+      - name: Combine Amazon Lens chunks and summarize results
+        env:
+          RESET_AMAZON_CACHE: ${{ inputs.refresh_amazon }}
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const dir = 'amazon-lens-artifacts';
+          const read = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } };
+          const files = (pattern) => fs.existsSync(dir) ? fs.readdirSync(dir).filter(f => pattern.test(f)).sort((a,b) => +(a.match(/-(\d+)\.json$/)?.[1]||0) - +(b.match(/-(\d+)\.json$/)?.[1]||0)).map(f => `${dir}/${f}`) : [];
+          const records = (pattern) => files(pattern).flatMap(file => { const d=read(file,[]); return Array.isArray(d) ? d : d.products || d.matches || d.items || (d && typeof d==='object' ? [d] : []); });
+          const write = (name, data) => { fs.writeFileSync(name, JSON.stringify(data,null,2)); console.log(`Wrote ${name}: ${Array.isArray(data)?data.length:Object.keys(data).length}`); };
+          const clean = v => String(v||'').toLowerCase().replace(/https?:\/\//g,'').replace(/[?#].*$/g,'').replace(/[^a-z0-9]+/g,' ').replace(/\s+/g,' ').trim();
+          const key = x => { for (const [p,v] of [['product',x.productId||x.cjProductId||x.sourceProductId||x.id],['name',x.productName||x.cjProductName||x.originalProductName||x.keyword],['url',x.productUrl||x.url||x.amazonUrl],['title',x.title||x.amazonTitle]]) { const c=clean(v); if(c) return `${p}:${c}`; } return ''; };
+          const num = v => Number.isFinite(Number(v)) ? Number(v) : 0;
+          const quality = x => num(x.score)*1000+num(x.matchScore)*20+num(x.bestRating)*20+Math.log10(num(x.bestRatingsTotal)+1)*60+(x.productUrl||x.url||x.amazonUrl?30:0)+(x.asin?30:0)+(x.isBestSeller?40:0);
+          const reset = /^(1|true|yes)$/i.test(String(process.env.RESET_AMAZON_CACHE||'false'));
+          const cache = new Map();
+          const put = x => { const k=key(x); if(k && (!cache.has(k)||quality(x)>quality(cache.get(k)))) cache.set(k,x); };
+          if(!reset) (Array.isArray(read('amazon-products.json',[]))?read('amazon-products.json',[]):[]).forEach(put);
+          records(/^amazon-products-\d+\.json$/).forEach(put);
+          write('amazon-products.json',[...cache.values()]);
+          const matches = records(/^lens-amazon-matches-\d+\.json$/);
+          const failures = records(/^lens-amazon-failures-\d+\.json$/);
+          write('lens-amazon-matches.json', matches);
+          write('lens-amazon-failures.json', failures);
+          const usage={};
+          for(const file of files(/^lens-provider-usage-\d+\.json$/)){ const d=read(file,{}); for(const [month,providers] of Object.entries(d)){ usage[month]||={}; for(const [provider,value] of Object.entries(providers||{})) usage[month][provider]=Math.max(num(usage[month][provider]),num(value)); } }
+          write('lens-provider-usage.json',usage);
+          const metas=files(/^lens-amazon-meta-\d+\.json$/).map(f=>read(f,{})).filter(x=>x&&typeof x==='object'&&!Array.isArray(x));
+          const first=metas[0]||{}, month=metas.find(x=>x.month)?.month||new Date().toISOString().slice(0,7);
+          const metaOut = {...first,updatedAt:new Date().toISOString(),month,startIndex:0,maxProducts:metas.reduce((s,x)=>s+num(x.maxProducts),0),matches:matches.length,failures:failures.length,providerUsage:usage[month]||{},resetAmazonCache:metas.some(x=>Boolean(x.resetAmazonCache)),chunks:metas.map(x=>({startIndex:num(x.startIndex),maxProducts:num(x.maxProducts),matches:num(x.matches),failures:num(x.failures),providerUsage:x.providerUsage||{}}))};
+          write('lens-amazon-meta.json', metaOut);
+
+          const summaryLines = [
+            '### VRSQ Amazon-Only Test Summary',
+            `- **Model**: ${metaOut.vrsqModel || 'qwen2.5vl:7b'}`,
+            `- **Matches**: ${matches.length}`,
+            `- **Failures**: ${failures.length}`,
+            `- **Provider usage**: \`${JSON.stringify(usage[month] || {})}\``
+          ];
+          if (matches.length) {
+            summaryLines.push('', '| Product | Amazon Title | Rating | Score |', '| --- | --- | --- | --- |');
+            for (const m of matches.slice(0, 10)) {
+              const pName = String(m.productName || '').slice(0, 50).replace(/\|/g, ' ');
+              const aTitle = String(m.amazon?.title || '').slice(0, 60).replace(/\|/g, ' ');
+              summaryLines.push(`| ${pName} | ${aTitle} | ${m.amazon?.rating ?? '-'} | ${m.amazon?.score ?? '-'} |`);
+            }
+          }
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summaryLines.join('\n') + '\n');
+          NODE
+
+      - name: Upload merged Amazon Lens results
+        uses: actions/upload-artifact@v4
+        with:
+          name: amazon-lens-merged
+          if-no-files-found: warn
+          path: |
+            amazon-products.json
+            lens-amazon-matches.json
+            lens-amazon-failures.json
+            lens-amazon-meta.json
+            lens-provider-usage.json
+
+      - name: Push Amazon JSONs back to Droptrendv2-backend
+        if: ${{ inputs.push_to_backend == true }}
+        env:
+          BACKEND_REPO_TOKEN: ${{ secrets.BACKEND_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          BACKEND_DIR="$(mktemp -d)"
+          ASKPASS_SCRIPT="$(mktemp)"
+          cleanup() {
+            rm -rf "$BACKEND_DIR" "$ASKPASS_SCRIPT"
+          }
+          trap cleanup EXIT
+
+          cat > "$ASKPASS_SCRIPT" <<'SH'
+          #!/usr/bin/env sh
+          case "$1" in
+            *Username*) echo "x-access-token" ;;
+            *Password*) echo "$BACKEND_REPO_TOKEN" ;;
+          esac
+          SH
+          chmod 700 "$ASKPASS_SCRIPT"
+          export GIT_ASKPASS="$ASKPASS_SCRIPT"
+          export GIT_TERMINAL_PROMPT=0
+
+          git clone --depth=1 --branch main "https://github.com/ayazzxcs/Droptrendv2-backend.git" "$BACKEND_DIR"
+          for file in amazon-products.json lens-amazon-matches.json lens-amazon-failures.json lens-amazon-meta.json lens-provider-usage.json; do
+            [ -f "$file" ] && cp "$file" "$BACKEND_DIR/$file"
+          done
+
+          cd "$BACKEND_DIR"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          for file in amazon-products.json lens-amazon-matches.json lens-amazon-failures.json lens-amazon-meta.json lens-provider-usage.json; do
+            [ -f "$file" ] && git add "$file"
+          done
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+
+          git commit -m "Update Amazon Lens data [skip ci]"
+          git push origin main || { git pull --rebase --autostash origin main; git push origin main; }
