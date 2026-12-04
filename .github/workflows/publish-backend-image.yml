@@ -1,0 +1,62 @@
+name: Publish Backend Container Image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: droptrend-publish-backend-image
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          docker system prune -af || true
+          df -h
+
+      - name: Checkout private backend repository
+        uses: actions/checkout@v4
+        with:
+          repository: ayazzxcs/Droptrendv2-backend
+          ref: main
+          token: ${{ secrets.BACKEND_REPO_TOKEN }}
+          path: backend-src
+
+      - name: Resolve backend commit SHA
+        shell: bash
+        run: |
+          BACKEND_SHA="$(git -C backend-src rev-parse HEAD)"
+          echo "BACKEND_SHA=${BACKEND_SHA}" >> "$GITHUB_ENV"
+          echo "Building backend commit ${BACKEND_SHA}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.BACKEND_REPO_TOKEN }}
+
+      - name: Build and push private container image
+        uses: docker/build-push-action@v6
+        with:
+          context: backend-src
+          file: backend-src/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/ayazzxcs/droptrendv2-backend:latest
+            ghcr.io/ayazzxcs/droptrendv2-backend:${{ env.BACKEND_SHA }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=https://github.com/ayazzxcs/Droptrendv2-backend
+            org.opencontainers.image.description=Private scraper runtime image for Droptrendv2-backend
